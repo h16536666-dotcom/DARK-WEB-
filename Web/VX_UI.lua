@@ -1,0 +1,917 @@
+--[[
+    VX_UI.lua — GT3 Carbon Middle-Bottom Dashboard, Telemetry (F2), Diagnostics (F3) & Granular UI Hiding
+    Version: 3.5.0 (Replaced VideoMode with hideDashboard, hideBrookhavenUI keep-list & hideSteeringUI)
+]]
+
+local VX = _G.VX
+if not VX or not VX.Framework then
+    error("[VX_UI] Requires VX_Kernel")
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local Module = VX.Framework.Module.new({
+    Name = "UI",
+    Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "VehicleState" },
+    Version = "3.5.0",
+})
+
+local GT3 = {
+    carbonDeep = Color3.fromRGB(10, 11, 14),
+    carbon     = Color3.fromRGB(18, 20, 26),
+    carbonCard = Color3.fromRGB(26, 29, 38),
+    carbonLine = Color3.fromRGB(44, 49, 64),
+    amber      = Color3.fromRGB(255, 180, 0),
+    cyan       = Color3.fromRGB(0, 212, 255),
+    green      = Color3.fromRGB(34, 229, 138),
+    crimson    = Color3.fromRGB(255, 42, 60),
+    text       = Color3.fromRGB(244, 246, 250),
+    muted      = Color3.fromRGB(140, 148, 168),
+}
+
+local function _getSetting(path, fallback)
+    if _G.VX and type(_G.VX.getSetting) == "function" then
+        local v = _G.VX.getSetting(path)
+        if v ~= nil then return v end
+    end
+    return fallback
+end
+
+local function _setSetting(path, val)
+    if _G.VX and type(_G.VX.setSetting) == "function" then
+        _G.VX.setSetting(path, val)
+    end
+end
+
+local function _corner(parent, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = parent
+    return c
+end
+
+local function _stroke(parent, color, trans, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or GT3.carbonLine
+    s.Transparency = trans or 0.35
+    s.Thickness = thickness or 1
+    s.Parent = parent
+    return s
+end
+
+function Module:_trackConn(conn)
+    if conn then table.insert(self._conns, conn) end
+    return conn
+end
+
+function Module:_clearConns()
+    for _, c in ipairs(self._conns) do
+        if typeof(c) == "RBXScriptConnection" then
+            c:Disconnect()
+        elseif type(c) == "table" and c.Disconnect then
+            c:Disconnect()
+        end
+    end
+    self._conns = {}
+end
+
+function Module:Construct()
+    self._conns = {}
+    self._gui = nil
+    self._dash = nil
+    self._notifContainer = nil
+    self._telFrame = nil
+    self._diagFrame = nil
+    self._shiftLeds = {}
+    self._telLabels = {}
+    self._diagLabels = {}
+    self._hiddenBrookhaven = {}
+    self._hiddenScreenGuis = {}
+    self._hiddenSteering = {}
+    self._mghDescConn = nil
+    self._lastUiEnforce = 0
+    self._diagOpen = false
+    self._lastDiagUpdate = 0
+    self._lastAbsCount = 0
+    self._lastAbsTime = 0
+end
+
+function Module:Init(deps)
+    self.core = deps.Core
+    self.profiles = deps.Profiles
+    self.powertrain = deps.Powertrain
+    self.drive = deps.DriveSystem
+    self.chassis = deps.Chassis
+    self.state = deps.VehicleState
+    _G.VX.UI = self
+end
+
+function Module:Start()
+    self:_createGui()
+
+    self:_trackConn(_G.VX.bus:on("vehicle.stateChanged", function(evt)
+        if not evt then return end
+        if evt.to == "Ready" then
+            local prof = self.profiles:current()
+            self:notify("GT3 TELEMETRY", (prof and prof.name or "Engine") .. " Online", GT3.amber, 2.4)
+            if _getSetting("hideBrookhavenUI", false) then
+                task.delay(0.15, function() self:_enforceBrookhavenHide() end)
+            end
+            if _getSetting("hideSteeringUI", false) then
+                task.delay(0.15, function() self:_applySteeringUI(true) end)
+            end
+        elseif evt.to == "Disabled" then
+            if self._dash then self._dash.Visible = false end
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.shift", function(evt)
+        if self._gearBox then
+            local col = (evt and evt.emergency) and GT3.crimson or GT3.amber
+            self._gearBox.BackgroundColor3 = col
+            self._gearLbl.TextColor3 = GT3.carbonDeep
+            TweenService:Create(self._gearBox, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                BackgroundColor3 = GT3.carbon,
+            }):Play()
+            TweenService:Create(self._gearLbl, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                TextColor3 = GT3.amber,
+            }):Play()
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.launchStart", function(evt)
+        local target = evt and evt.target or 6500
+        self:notify("LAUNCH CONTROL", string.format("Armed @ %d RPM", target), GT3.amber, 1.8)
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.launchRelease", function(evt)
+        if evt and evt.quality then
+            local q = string.upper(tostring(evt.quality))
+            local col = (q == "PERFECT") and GT3.green or ((q == "GOOD") and GT3.cyan or GT3.crimson)
+            self:notify("LAUNCH RELEASE", q .. " LAUNCH", col, 2.2)
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("profiles.changed", function(evt)
+        if evt and evt.profile then
+            self:notify("ENGINE PROFILE", evt.profile.name, GT3.cyan, 2.0)
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
+        if not evt then return end
+        if evt.path == "physics.telemetryHud" and self._telFrame then
+            self._telFrame.Visible = (evt.new == true)
+        elseif evt.path == "hideDashboard" then
+            self:_applyDashboardHidden(evt.new == true)
+        elseif evt.path == "hideBrookhavenUI" then
+            self:_applyBrookhavenUI(evt.new == true)
+        elseif evt.path == "hideSteeringUI" then
+            self:_applySteeringUI(evt.new == true)
+        end
+    end))
+
+    self:_trackConn(UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.KeyCode == Enum.KeyCode.F2 then
+            self:toggleTelemetry()
+        elseif input.KeyCode == Enum.KeyCode.F3 then
+            self:toggleDiagnostics()
+        end
+    end))
+
+    self:_trackConn(RunService.RenderStepped:Connect(function()
+        self:_update()
+    end))
+end
+
+function Module:_createGui()
+    local player = Players.LocalPlayer
+    local pg = player and player:WaitForChild("PlayerGui", 5)
+    if not pg then return end
+
+    local existing = pg:FindFirstChild("VX_HUD")
+    if existing then existing:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "VX_HUD"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 5
+    gui.Parent = pg
+    self._gui = gui
+    self.gui = gui
+
+    self:_createDashboard(gui)
+    self:_createNotifications(gui)
+    self:_createTelemetry(gui)
+    self:_createDiagnostics(gui)
+
+    if _getSetting("hideDashboard", false) then
+        self:_applyDashboardHidden(true)
+    end
+    if _getSetting("hideBrookhavenUI", false) then
+        self:_applyBrookhavenUI(true)
+    end
+    if _getSetting("hideSteeringUI", false) then
+        self:_applySteeringUI(true)
+    end
+end
+
+-- ==================== UI VISIBILITY CONTROLS ====================
+
+function Module:_applyDashboardHidden(hide)
+    if self._dash and hide then
+        self._dash.Visible = false
+    end
+    if self._notifContainer then
+        self._notifContainer.Visible = not hide
+    end
+end
+
+function Module:_buildBrookhavenKeepSet(handler)
+    local keep = {}
+    if not handler then return keep end
+    local vc = handler:FindFirstChild("VehicleControls")
+    if not vc then return keep end
+    keep[vc] = true
+    local ctrls = vc:FindFirstChild("Controls")
+    if not ctrls then return keep end
+    keep[ctrls] = true
+    for _, folderName in ipairs({ "Pedals", "Steering" }) do
+        local sub = ctrls:FindFirstChild(folderName)
+        if sub then
+            keep[sub] = true
+            for _, d in ipairs(sub:GetDescendants()) do
+                keep[d] = true
+            end
+        end
+    end
+    return keep
+end
+
+function Module:_enforceBrookhavenHide()
+    if not _getSetting("hideBrookhavenUI", false) then return end
+    local player = Players.LocalPlayer
+    local pg = player and player:FindFirstChild("PlayerGui")
+    if not pg then return end
+
+    for _, child in ipairs(pg:GetChildren()) do
+        if child:IsA("ScreenGui")
+            and child ~= self._gui
+            and child.Name ~= "VX_Panel"
+            and child.Name ~= "VX_CommunityNotice"
+            and child.Name ~= "MainGUIHandler"
+            and child.Name ~= "TouchGui" then
+            if self._hiddenScreenGuis[child] == nil then
+                self._hiddenScreenGuis[child] = child.Enabled
+            end
+            child.Enabled = false
+        end
+    end
+
+    local handler = pg:FindFirstChild("MainGUIHandler")
+    if not handler then return end
+    local keep = self:_buildBrookhavenKeepSet(handler)
+    for _, desc in ipairs(handler:GetDescendants()) do
+        if desc:IsA("GuiObject") and not keep[desc] then
+            if self._hiddenBrookhaven[desc] == nil then
+                self._hiddenBrookhaven[desc] = desc.Visible
+            end
+            if desc.Visible then
+                desc.Visible = false
+            end
+        end
+    end
+end
+
+function Module:_applyBrookhavenUI(hide)
+    if self._mghDescConn then
+        self._mghDescConn:Disconnect()
+        self._mghDescConn = nil
+    end
+
+    if hide then
+        self:_enforceBrookhavenHide()
+        local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+        local handler = pg and pg:FindFirstChild("MainGUIHandler")
+        if handler then
+            self._mghDescConn = handler.DescendantAdded:Connect(function()
+                if _getSetting("hideBrookhavenUI", false) then
+                    task.defer(function() self:_enforceBrookhavenHide() end)
+                end
+            end)
+        end
+    else
+        for obj, origVis in pairs(self._hiddenBrookhaven) do
+            if obj and obj.Parent then
+                pcall(function() obj.Visible = origVis end)
+            end
+        end
+        self._hiddenBrookhaven = {}
+
+        for gui, origEn in pairs(self._hiddenScreenGuis) do
+            if gui and gui.Parent then
+                pcall(function() gui.Enabled = origEn end)
+            end
+        end
+        self._hiddenScreenGuis = {}
+    end
+end
+
+function Module:_applySteeringUI(hide)
+    local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+    local handler = pg and pg:FindFirstChild("MainGUIHandler")
+    local vc = handler and handler:FindFirstChild("VehicleControls")
+    local ctrls = vc and vc:FindFirstChild("Controls")
+    if not ctrls then return end
+
+    for _, name in ipairs({ "Pedals", "Steering" }) do
+        local sub = ctrls:FindFirstChild(name)
+        if sub and sub:IsA("GuiObject") then
+            if hide then
+                if self._hiddenSteering[sub] == nil then
+                    self._hiddenSteering[sub] = sub.Visible
+                end
+                sub.Visible = false
+            else
+                local orig = self._hiddenSteering[sub]
+                if orig ~= nil then
+                    sub.Visible = orig
+                else
+                    sub.Visible = true
+                end
+            end
+        end
+    end
+    if not hide then
+        self._hiddenSteering = {}
+    end
+end
+
+-- ==================== DASHBOARD & OVERLAYS ====================
+
+function Module:_createDashboard(gui)
+    local dash = Instance.new("Frame")
+    dash.Name = "GT3_Dashboard"
+    dash.Size = UDim2.new(0, 366, 0, 162)
+    dash.AnchorPoint = Vector2.new(0.5, 1)
+    dash.Position = UDim2.new(0.5, 0, 1, -16)
+    dash.BackgroundColor3 = GT3.carbonDeep
+    dash.BackgroundTransparency = 0.08
+    dash.BorderSizePixel = 0
+    dash.Visible = false
+    dash.Parent = gui
+    _corner(dash, 10)
+    _stroke(dash, GT3.carbonLine, 0.2, 1.4)
+    self._dash = dash
+
+    local trim = Instance.new("Frame")
+    trim.Size = UDim2.new(1, -24, 0, 2)
+    trim.Position = UDim2.new(0, 12, 0, 0)
+    trim.BackgroundColor3 = GT3.amber
+    trim.BorderSizePixel = 0
+    trim.Parent = dash
+
+    local ledBar = Instance.new("Frame")
+    ledBar.Size = UDim2.new(1, -28, 0, 7)
+    ledBar.Position = UDim2.new(0, 14, 0, 8)
+    ledBar.BackgroundTransparency = 1
+    ledBar.Parent = dash
+
+    local ledLayout = Instance.new("UIListLayout")
+    ledLayout.FillDirection = Enum.FillDirection.Horizontal
+    ledLayout.Padding = UDim.new(0, 3)
+    ledLayout.Parent = ledBar
+
+    self._shiftLeds = {}
+    for i = 1, 12 do
+        local led = Instance.new("Frame")
+        led.Size = UDim2.new(1 / 12, -3, 1, 0)
+        led.BackgroundColor3 = GT3.carbonCard
+        led.BorderSizePixel = 0
+        led.Parent = ledBar
+        _corner(led, 2)
+        self._shiftLeds[i] = led
+    end
+
+    local speedLbl = Instance.new("TextLabel")
+    speedLbl.Size = UDim2.new(0, 128, 0, 48)
+    speedLbl.Position = UDim2.new(0, 14, 0, 20)
+    speedLbl.BackgroundTransparency = 1
+    speedLbl.Font = Enum.Font.GothamBlack
+    speedLbl.TextSize = 44
+    speedLbl.TextXAlignment = Enum.TextXAlignment.Left
+    speedLbl.TextColor3 = GT3.text
+    speedLbl.Text = "0"
+    speedLbl.Parent = dash
+    self._speedLbl = speedLbl
+
+    local unitLbl = Instance.new("TextLabel")
+    unitLbl.Size = UDim2.new(0, 60, 0, 14)
+    unitLbl.Position = UDim2.new(0, 16, 0, 66)
+    unitLbl.BackgroundTransparency = 1
+    unitLbl.Font = Enum.Font.GothamBold
+    unitLbl.TextSize = 10
+    unitLbl.TextXAlignment = Enum.TextXAlignment.Left
+    unitLbl.TextColor3 = GT3.amber
+    unitLbl.Text = "MPH"
+    unitLbl.Parent = dash
+
+    local gearBox = Instance.new("Frame")
+    gearBox.Size = UDim2.new(0, 56, 0, 56)
+    gearBox.Position = UDim2.new(0.5, -28, 0, 22)
+    gearBox.BackgroundColor3 = GT3.carbon
+    gearBox.BorderSizePixel = 0
+    gearBox.Parent = dash
+    _corner(gearBox, 8)
+    _stroke(gearBox, GT3.amber, 0.35, 1.4)
+    self._gearBox = gearBox
+
+    local gearLbl = Instance.new("TextLabel")
+    gearLbl.Size = UDim2.new(1, 0, 1, 0)
+    gearLbl.BackgroundTransparency = 1
+    gearLbl.Font = Enum.Font.GothamBlack
+    gearLbl.TextSize = 30
+    gearLbl.TextColor3 = GT3.amber
+    gearLbl.Text = "1"
+    gearLbl.Parent = gearBox
+    self._gearLbl = gearLbl
+
+    local boostLbl = Instance.new("TextLabel")
+    boostLbl.Size = UDim2.new(0, 124, 0, 18)
+    boostLbl.Position = UDim2.new(1, -138, 0, 22)
+    boostLbl.BackgroundTransparency = 1
+    boostLbl.Font = Enum.Font.GothamBold
+    boostLbl.TextSize = 14
+    boostLbl.TextXAlignment = Enum.TextXAlignment.Right
+    boostLbl.TextColor3 = GT3.cyan
+    boostLbl.Text = "0.0 PSI"
+    boostLbl.Parent = dash
+    self._boostLbl = boostLbl
+
+    local boostBg = Instance.new("Frame")
+    boostBg.Size = UDim2.new(0, 112, 0, 5)
+    boostBg.Position = UDim2.new(1, -126, 0, 42)
+    boostBg.BackgroundColor3 = GT3.carbonCard
+    boostBg.BorderSizePixel = 0
+    boostBg.Parent = dash
+    _corner(boostBg, 2)
+
+    local boostFill = Instance.new("Frame")
+    boostFill.Size = UDim2.new(0, 0, 1, 0)
+    boostFill.BackgroundColor3 = GT3.cyan
+    boostFill.BorderSizePixel = 0
+    boostFill.Parent = boostBg
+    _corner(boostFill, 2)
+    self._boostFill = boostFill
+
+    local rpmLbl = Instance.new("TextLabel")
+    rpmLbl.Size = UDim2.new(0, 124, 0, 16)
+    rpmLbl.Position = UDim2.new(1, -138, 0, 54)
+    rpmLbl.BackgroundTransparency = 1
+    rpmLbl.Font = Enum.Font.Code
+    rpmLbl.TextSize = 12
+    rpmLbl.TextXAlignment = Enum.TextXAlignment.Right
+    rpmLbl.TextColor3 = GT3.muted
+    rpmLbl.Text = "800 RPM"
+    rpmLbl.Parent = dash
+    self._rpmLbl = rpmLbl
+
+    local rpmBg = Instance.new("Frame")
+    rpmBg.Size = UDim2.new(1, -28, 0, 10)
+    rpmBg.Position = UDim2.new(0, 14, 0, 86)
+    rpmBg.BackgroundColor3 = GT3.carbonCard
+    rpmBg.BorderSizePixel = 0
+    rpmBg.Parent = dash
+    _corner(rpmBg, 4)
+
+    local rpmFill = Instance.new("Frame")
+    rpmFill.Size = UDim2.new(0, 0, 1, 0)
+    rpmFill.BackgroundColor3 = GT3.green
+    rpmFill.BorderSizePixel = 0
+    rpmFill.Parent = rpmBg
+    _corner(rpmFill, 4)
+    self._rpmFill = rpmFill
+
+    local redMark = Instance.new("Frame")
+    redMark.Size = UDim2.new(0, 2, 1, 2)
+    redMark.Position = UDim2.new(0.9, 0, 0, -1)
+    redMark.BackgroundColor3 = GT3.crimson
+    redMark.BorderSizePixel = 0
+    redMark.ZIndex = 3
+    redMark.Parent = rpmBg
+    self._redMark = redMark
+
+    local thrBg = Instance.new("Frame")
+    thrBg.Size = UDim2.new(0.5, -18, 0, 5)
+    thrBg.Position = UDim2.new(0, 14, 0, 102)
+    thrBg.BackgroundColor3 = GT3.carbonCard
+    thrBg.BorderSizePixel = 0
+    thrBg.Parent = dash
+    _corner(thrBg, 2)
+
+    local thrFill = Instance.new("Frame")
+    thrFill.Size = UDim2.new(0, 0, 1, 0)
+    thrFill.BackgroundColor3 = GT3.green
+    thrFill.BorderSizePixel = 0
+    thrFill.Parent = thrBg
+    _corner(thrFill, 2)
+    self._thrFill = thrFill
+
+    local brkBg = Instance.new("Frame")
+    brkBg.Size = UDim2.new(0.5, -18, 0, 5)
+    brkBg.Position = UDim2.new(0.5, 4, 0, 102)
+    brkBg.BackgroundColor3 = GT3.carbonCard
+    brkBg.BorderSizePixel = 0
+    brkBg.Parent = dash
+    _corner(brkBg, 2)
+
+    local brkFill = Instance.new("Frame")
+    brkFill.Size = UDim2.new(0, 0, 1, 0)
+    brkFill.BackgroundColor3 = GT3.crimson
+    brkFill.BorderSizePixel = 0
+    brkFill.Parent = brkBg
+    _corner(brkFill, 2)
+    self._brkFill = brkFill
+
+    local metaLbl = Instance.new("TextLabel")
+    metaLbl.Size = UDim2.new(1, -28, 0, 18)
+    metaLbl.Position = UDim2.new(0, 14, 0, 114)
+    metaLbl.BackgroundTransparency = 1
+    metaLbl.Font = Enum.Font.GothamBold
+    metaLbl.TextSize = 11
+    metaLbl.TextXAlignment = Enum.TextXAlignment.Left
+    metaLbl.TextColor3 = GT3.muted
+    metaLbl.Text = "AWD  |  NORMAL  |  STG 1"
+    metaLbl.Parent = dash
+    self._metaLbl = metaLbl
+
+    local flagsLbl = Instance.new("TextLabel")
+    flagsLbl.Size = UDim2.new(1, -120, 0, 18)
+    flagsLbl.Position = UDim2.new(0, 14, 0, 134)
+    flagsLbl.BackgroundTransparency = 1
+    flagsLbl.Font = Enum.Font.GothamBold
+    flagsLbl.TextSize = 11
+    flagsLbl.TextXAlignment = Enum.TextXAlignment.Left
+    flagsLbl.TextColor3 = GT3.green
+    flagsLbl.Text = ""
+    flagsLbl.Parent = dash
+    self._flagsLbl = flagsLbl
+
+    local brakeTempLbl = Instance.new("TextLabel")
+    brakeTempLbl.Size = UDim2.new(0, 96, 0, 18)
+    brakeTempLbl.Position = UDim2.new(1, -110, 0, 134)
+    brakeTempLbl.BackgroundTransparency = 1
+    brakeTempLbl.Font = Enum.Font.Code
+    brakeTempLbl.TextSize = 11
+    brakeTempLbl.TextXAlignment = Enum.TextXAlignment.Right
+    brakeTempLbl.TextColor3 = GT3.muted
+    brakeTempLbl.Text = "BRK 60C"
+    brakeTempLbl.Parent = dash
+    self._brakeTempLbl = brakeTempLbl
+end
+
+function Module:_createNotifications(gui)
+    local nc = Instance.new("Frame")
+    nc.Name = "Notifications"
+    nc.Size = UDim2.new(0, 300, 0, 180)
+    nc.Position = UDim2.new(0.5, -150, 0, 14)
+    nc.BackgroundTransparency = 1
+    nc.Parent = gui
+
+    local list = Instance.new("UIListLayout")
+    list.Padding = UDim.new(0, 6)
+    list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    list.Parent = nc
+    self._notifContainer = nc
+end
+
+function Module:notify(titleOrMsg, msgOrDuration, color, duration)
+    if not self._notifContainer or _getSetting("hideDashboard", false) then return end
+
+    local title, msg, accent, dur
+    if msgOrDuration == nil or type(msgOrDuration) == "number" then
+        title = "GT3"
+        msg = tostring(titleOrMsg)
+        accent = GT3.amber
+        dur = msgOrDuration or 2.4
+    else
+        title = tostring(titleOrMsg)
+        msg = tostring(msgOrDuration)
+        accent = color or GT3.amber
+        dur = duration or 2.4
+    end
+
+    local toast = Instance.new("Frame")
+    toast.Size = UDim2.new(1, 0, 0, 44)
+    toast.BackgroundColor3 = GT3.carbonDeep
+    toast.BackgroundTransparency = 0.08
+    toast.BorderSizePixel = 0
+    toast.Parent = self._notifContainer
+    _corner(toast, 8)
+    _stroke(toast, accent, 0.3)
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(0, 4, 1, -10)
+    bar.Position = UDim2.new(0, 6, 0, 5)
+    bar.BackgroundColor3 = accent
+    bar.BorderSizePixel = 0
+    bar.Parent = toast
+    _corner(bar, 2)
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.Size = UDim2.new(1, -24, 0, 15)
+    titleLbl.Position = UDim2.new(0, 16, 0, 5)
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.Font = Enum.Font.GothamBlack
+    titleLbl.TextSize = 10
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.TextColor3 = accent
+    titleLbl.Text = string.upper(title)
+    titleLbl.Parent = toast
+
+    local msgLbl = Instance.new("TextLabel")
+    msgLbl.Size = UDim2.new(1, -24, 0, 18)
+    msgLbl.Position = UDim2.new(0, 16, 0, 21)
+    msgLbl.BackgroundTransparency = 1
+    msgLbl.Font = Enum.Font.GothamSemibold
+    msgLbl.TextSize = 12
+    msgLbl.TextXAlignment = Enum.TextXAlignment.Left
+    msgLbl.TextColor3 = GT3.text
+    msgLbl.Text = msg
+    msgLbl.Parent = toast
+
+    task.delay(dur, function()
+        if toast and toast.Parent then
+            TweenService:Create(toast, TweenInfo.new(0.25), { BackgroundTransparency = 1 }):Play()
+            TweenService:Create(bar, TweenInfo.new(0.25), { BackgroundTransparency = 1 }):Play()
+            TweenService:Create(titleLbl, TweenInfo.new(0.25), { TextTransparency = 1 }):Play()
+            TweenService:Create(msgLbl, TweenInfo.new(0.25), { TextTransparency = 1 }):Play()
+            task.wait(0.26)
+            if toast and toast.Parent then toast:Destroy() end
+        end
+    end)
+end
+
+function Module:_createTelemetry(gui)
+    local f = Instance.new("Frame")
+    f.Name = "GT3_Telemetry"
+    f.Size = UDim2.new(0, 260, 0, 288)
+    f.Position = UDim2.new(0, 16, 0, 16)
+    f.BackgroundColor3 = GT3.carbonDeep
+    f.BackgroundTransparency = 0.1
+    f.Visible = _getSetting("physics.telemetryHud", false)
+    f.Parent = gui
+    _corner(f, 8)
+    _stroke(f, GT3.amber, 0.4)
+    self._telFrame = f
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -16, 0, 24)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = GT3.amber
+    title.Text = "GT3 TELEMETRY (F2)"
+    title.Parent = f
+
+    local keys = { "State", "Speed", "Power", "RPM", "Gear", "Boost", "Throttle", "Slip", "Slope", "Grip", "Tires", "Brakes" }
+    for i, k in ipairs(keys) do
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -20, 0, 18)
+        lbl.Position = UDim2.new(0, 10, 0, 32 + (i - 1) * 20)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Code
+        lbl.TextSize = 11
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = GT3.text
+        lbl.Text = k .. ": --"
+        lbl.Parent = f
+        self._telLabels[k] = lbl
+    end
+end
+
+function Module:toggleTelemetry()
+    _setSetting("physics.telemetryHud", not _getSetting("physics.telemetryHud", false))
+end
+
+function Module:_createDiagnostics(gui)
+    local f = Instance.new("Frame")
+    f.Name = "GT3_Diagnostics"
+    f.Size = UDim2.new(0, 350, 0, 400)
+    f.Position = UDim2.new(1, -366, 0, 16)
+    f.BackgroundColor3 = GT3.carbonDeep
+    f.BackgroundTransparency = 0.1
+    f.Visible = false
+    f.Parent = gui
+    _corner(f, 8)
+    _stroke(f, GT3.cyan, 0.4)
+    self._diagFrame = f
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -16, 0, 24)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = GT3.cyan
+    title.Text = "VX DIAGNOSTICS (F3)"
+    title.Parent = f
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -14, 1, -38)
+    scroll.Position = UDim2.new(0, 7, 0, 32)
+    scroll.BackgroundTransparency = 1
+    scroll.ScrollBarThickness = 4
+    scroll.ScrollBarImageColor3 = GT3.cyan
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.Parent = f
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 2)
+    layout.Parent = scroll
+    self._diagScroll = scroll
+end
+
+function Module:toggleDiagnostics()
+    self._diagOpen = not self._diagOpen
+    if self._diagFrame then
+        self._diagFrame.Visible = self._diagOpen
+    end
+end
+
+function Module:_refreshDiagnostics()
+    if not self._diagFrame or not self._diagFrame.Visible then return end
+    local now = os.clock()
+    if now - self._lastDiagUpdate < 0.25 then return end
+    self._lastDiagUpdate = now
+
+    local all = _G.VX.diagnostics and _G.VX.diagnostics.getAll() or {}
+    local keys = {}
+    for k in pairs(all) do table.insert(keys, k) end
+    table.sort(keys)
+
+    for _, k in ipairs(keys) do
+        local entry = all[k]
+        local lbl = self._diagLabels[k]
+        if not lbl then
+            lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -8, 0, 18)
+            lbl.BackgroundTransparency = 1
+            lbl.Font = Enum.Font.Code
+            lbl.TextSize = 11
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.TextColor3 = GT3.text
+            lbl.Parent = self._diagScroll
+            self._diagLabels[k] = lbl
+        end
+        local status = entry.status
+        lbl.TextColor3 = (status == "error") and GT3.crimson or ((status == "warn") and GT3.amber or GT3.text)
+        lbl.Text = string.format("%-22s %s %s", entry.schema.label or k, tostring(entry.value), entry.schema.unit or "")
+    end
+end
+
+function Module:_update()
+    local now = os.clock()
+    if _getSetting("hideBrookhavenUI", false) and (now - self._lastUiEnforce >= 0.4) then
+        self._lastUiEnforce = now
+        self:_enforceBrookhavenHide()
+    end
+
+    if self._diagFrame and self._diagFrame.Visible then
+        self:_refreshDiagnostics()
+    end
+
+    if not self._dash then return end
+    local st = self.state:getVehicleState()
+    local dashAllowed = (st ~= "Disabled" and st ~= "Exiting") and not _getSetting("hideDashboard", false)
+    self._dash.Visible = dashAllowed
+
+    local telVisible = self._telFrame and self._telFrame.Visible
+    if not dashAllowed and not telVisible then return end
+
+    local auth = _G.VX.Authority
+    local handle = auth and auth:getHandle()
+    local velPart = handle and ((handle.root and handle.root.PrimaryPart) or handle.platform or handle.chassis or handle.seat)
+    local rawSpeed = velPart and velPart.AssemblyLinearVelocity.Magnitude or 0
+    local speedMph = rawSpeed * 0.626
+    local gear = self.powertrain:getGear()
+    local gearText = (gear == -1) and "R" or ((gear == 0) and "N" or tostring(gear))
+    local prof = self.profiles:current()
+    local maxRpm = (prof and prof.maxRPM) or 8500
+    local redline = (prof and prof.redlineRPM) or 8200
+    local rpm = self.powertrain:getRPM() or 800
+    local psi = self.drive:getBoost() or 0
+    local stg = _getSetting("turboStage", 1)
+    local customMult = _getSetting("turboCustomMultiplier", 1.0)
+    local stageCfg = self.core.config and self.core.config.turboStages and self.core.config.turboStages[stg]
+    local maxPsi = ((stageCfg and stageCfg.targetBoostPSI) or 21) * customMult
+    local smoothed = self.powertrain:getSmoothedThrottle() or 0
+    local thr = math.max(0, smoothed)
+    local brk = math.max(0, -smoothed)
+    local spinning = self.chassis.spinActive == true
+    local bNorm = math.clamp(self.drive.brakeTemp or 0, 0, 1)
+    local bDeg = 60 + bNorm * 640
+    local hp = (self.drive.getHorsepower and self.drive:getHorsepower()) or 0
+
+    if dashAllowed then
+        self._speedLbl.Text = tostring(math.floor(speedMph + 0.5))
+        self._gearLbl.Text = gearText
+
+        local pct = math.clamp(rpm / maxRpm, 0, 1)
+        local redPct = math.clamp(redline / maxRpm, 0.5, 0.98)
+        self._rpmLbl.Text = string.format("%d RPM", math.floor(rpm))
+        self._rpmFill.Size = UDim2.new(pct, 0, 1, 0)
+        self._rpmFill.BackgroundColor3 = (rpm >= redline * 0.96) and GT3.crimson or ((rpm >= redline * 0.82) and GT3.amber or GT3.green)
+        self._redMark.Position = UDim2.new(redPct, 0, 0, -1)
+
+        local ledPct = math.clamp((rpm - prof.idleRPM) / math.max(1, redline - prof.idleRPM), 0, 1)
+        local litCount = math.floor(ledPct * 12 + 0.3)
+        local flashRed = (rpm >= redline * 0.96) and ((now * 14) % 1 > 0.5)
+        for i = 1, 12 do
+            local led = self._shiftLeds[i]
+            if flashRed then
+                led.BackgroundColor3 = GT3.crimson
+            elseif i <= litCount then
+                led.BackgroundColor3 = (i >= 10) and GT3.crimson or ((i >= 6) and GT3.amber or GT3.green)
+            else
+                led.BackgroundColor3 = GT3.carbonCard
+            end
+        end
+
+        self._boostLbl.Text = string.format("%.1f PSI", psi)
+        self._boostFill.Size = UDim2.new(math.clamp(psi / math.max(1, maxPsi), 0, 1), 0, 1, 0)
+        self._thrFill.Size = UDim2.new(math.clamp(thr, 0, 1), 0, 1, 0)
+        self._brkFill.Size = UDim2.new(math.clamp(brk, 0, 1), 0, 1, 0)
+
+        local dt = _getSetting("drivetrain", "AWD")
+        local dm = string.upper(tostring(_getSetting("weightTransferMode", "Normal")))
+        self._metaLbl.Text = string.format("%s | %s | STG %d | %dHP | %s", dt, dm, stg, math.floor(hp + 0.5), prof and prof.name or "Default")
+
+        local absCount = self.drive._absActivations or 0
+        if absCount > self._lastAbsCount then
+            self._lastAbsCount = absCount
+            self._lastAbsTime = now
+        end
+        local absLive = (now - self._lastAbsTime) < 0.35
+
+        local flags = {}
+        if _getSetting("physics.tractionControl", false) and spinning then table.insert(flags, "TCS") end
+        if absLive then table.insert(flags, "ABS") end
+        if self.powertrain:isRevLimiting() then table.insert(flags, "REV") end
+        if self.powertrain:isTwostepActive() then table.insert(flags, "2-STEP") end
+        if self.powertrain:getShiftState() == "open" then table.insert(flags, "CLUTCH") end
+        if self.powertrain:getLaunchState() == "holding" then table.insert(flags, "LAUNCH") end
+        if spinning then table.insert(flags, "SLIP") end
+        self._flagsLbl.Text = table.concat(flags, " • ")
+        self._flagsLbl.TextColor3 = spinning and GT3.amber or GT3.green
+
+        self._brakeTempLbl.Text = string.format("BRK %.0fC", bDeg)
+        self._brakeTempLbl.TextColor3 = (bNorm >= 0.75) and GT3.crimson or ((bNorm >= 0.45) and GT3.amber or GT3.muted)
+    end
+
+    if telVisible then
+        local fTemp = 40 + (self.chassis:getTireTemp("front") or 0) * 90
+        local rTemp = 40 + (self.chassis:getTireTemp("rear") or 0) * 90
+        local hpMode = _getSetting("customHorsepower", false) and "Custom" or "Auto"
+        self._telLabels.State.Text = string.format("State:    %s", st)
+        self._telLabels.Speed.Text = string.format("Speed:    %.1f MPH", speedMph)
+        self._telLabels.Power.Text = string.format("Power:    %d HP (%s)", math.floor(hp + 0.5), hpMode)
+        self._telLabels.RPM.Text = string.format("RPM:      %d / %d", math.floor(rpm), maxRpm)
+        self._telLabels.Gear.Text = string.format("Gear:     %s", gearText)
+        self._telLabels.Boost.Text = string.format("Boost:    %.1f / %.0f PSI", psi, maxPsi)
+        self._telLabels.Throttle.Text = string.format("Throttle: %.0f%% | Brk: %.0f%%", thr * 100, brk * 100)
+        self._telLabels.Slip.Text = string.format("Slip:     %.2f (%s)", self.chassis.slipRatio or 0, spinning and "SPIN" or "GRIP")
+        self._telLabels.Slope.Text = string.format("Slope:    %.1f deg", self.chassis.slopeAngle or 0)
+        self._telLabels.Grip.Text = string.format("Grip:     F:%.2f R:%.2f", self.chassis.combinedFrontGrip or 0, self.chassis.combinedRearGrip or 0)
+        self._telLabels.Tires.Text = string.format("Tires:    F:%.0fC R:%.0fC", fTemp, rTemp)
+        self._telLabels.Brakes.Text = string.format("Brakes:   %.0f C", bDeg)
+    end
+end
+
+function Module:heartbeat()
+    return self._gui ~= nil and self._gui.Parent ~= nil
+end
+
+function Module:Stop()
+    self:_applyBrookhavenUI(false)
+    self:_applySteeringUI(false)
+    self:_clearConns()
+    if self._gui then
+        self._gui:Destroy()
+        self._gui = nil
+    end
+    self.gui = nil
+    _G.VX.UI = nil
+end
+
+return Module
